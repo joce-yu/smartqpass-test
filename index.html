@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SmartQPass 叫號測試</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/microsoft-signalr/7.0.14/signalr.min.js"></script>
+<style>
+  body { font-family: system-ui, "Microsoft JhengHei", sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 22px; }
+  .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 18px; }
+  .big { font-size: 40px; font-weight: 700; }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 12px; }
+  .label { color: #666; font-size: 14px; }
+  button { font-size: 18px; padding: 10px 20px; border-radius: 8px; border: none; background: #2563eb; color: #fff; cursor: pointer; }
+  button.secondary { background: #e5e7eb; color: #222; font-size: 14px; padding: 6px 12px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .turn { color: #16a34a; font-weight: 700; font-size: 22px; }
+  .msg { font-size: 14px; color: #b91c1c; min-height: 20px; }
+  #conn { font-size: 13px; color: #666; }
+  #apiUrl { width: 100%; font-size: 14px; padding: 8px; box-sizing: border-box; font-family: Consolas, monospace; margin-bottom: 8px; }
+  .hint { font-size: 13px; color: #666; }
+  pre { background: #f3f4f6; padding: 8px; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>SmartQPass 叫號測試 <span id="conn">（SignalR 連線中…）</span></h1>
+
+<div class="card">
+  <h2>0. API 網址</h2>
+  <input id="apiUrl" placeholder="例如 https://xxx.azurewebsites.net（留空 = 跟這個網頁同一個網站）">
+  <button class="secondary" onclick="saveApiUrl()">套用並重新連線</button>
+  <button class="secondary" onclick="setApiUrl(AZURE_URL)">Azure</button>
+  <button class="secondary" onclick="setApiUrl('https://localhost:7001')">本機 localhost</button>
+  <button class="secondary" onclick="setApiUrl('')">同網站</button>
+  <p class="hint">目前使用：<b id="apiNow"></b><br>
+  網址會記在瀏覽器，下次自動帶入。也可以用網址參數指定：<code>test.html?api=https://xxx.azurewebsites.net</code></p>
+</div>
+
+<div class="card">
+  <h2>1. 資料庫連線測試</h2>
+  <button class="secondary" onclick="testDb()">測試連線</button>
+  <pre id="dbResult">尚未測試</pre>
+</div>
+
+<div class="card" id="customer">
+  <h2>客人畫面</h2>
+  <div id="noTicket">
+    <p>尚未取號。正式版是掃 QR Code 後取號，這裡用按鈕模擬。</p>
+    <button id="btnTake" onclick="take()">掃碼取號</button>
+  </div>
+  <div id="hasTicket" style="display:none">
+    <div class="row">
+      <div><div class="label">您的號碼</div><div class="big" id="myNumber">-</div></div>
+      <div><div class="label">目前叫號</div><div class="big" id="custCurrent">-</div></div>
+    </div>
+    <div id="waiting"></div>
+    <p><button class="secondary" onclick="clearTicket()">清除我的號碼（模擬新客人）</button></p>
+  </div>
+  <div class="msg" id="custMsg"></div>
+</div>
+
+<div class="card" id="booth">
+  <h2>攤位畫面</h2>
+  <div class="row">
+    <div><div class="label">目前叫號</div><div class="big" id="boothCurrent">-</div></div>
+    <div><div class="label">已發到幾號</div><div class="big" id="boothIssued">-</div></div>
+    <div><div class="label">等待人數</div><div class="big" id="boothWaiting">-</div></div>
+  </div>
+  <button id="btnNext" onclick="next()">叫下一號</button>
+  <div class="msg" id="boothMsg"></div>
+</div>
+
+<script>
+// ===== API 網址設定 =====
+const AZURE_URL = "https://smartqpass-api-e0enbzf8ege5dvg5.taiwannorth-01.azurewebsites.net";
+const API_KEY = "smartqpass.apiBase";
+
+// 去掉結尾的斜線，避免組出 //api/...
+function normalizeUrl(u) { return (u || "").trim().replace(/\/+$/, ""); }
+
+// 讀取順序：網址參數 ?api= → 瀏覽器記住的 → 預設值
+// 預設值：直接雙擊開檔 (file://) 時用 Azure；放在 API 網站裡 (wwwroot) 時用同網站
+function loadApiBase() {
+  const fromQuery = new URLSearchParams(location.search).get("api");
+  if (fromQuery !== null) {
+    localStorage.setItem(API_KEY, normalizeUrl(fromQuery));
+    return normalizeUrl(fromQuery);
+  }
+  const saved = localStorage.getItem(API_KEY);
+  if (saved !== null) return saved;
+  return location.protocol === "file:" ? AZURE_URL : "";
+}
+
+const API_BASE = loadApiBase();
+document.getElementById("apiUrl").value = API_BASE;
+document.getElementById("apiNow").textContent = API_BASE || "（同網站）" + location.origin;
+
+function setApiUrl(u) { document.getElementById("apiUrl").value = u; saveApiUrl(); }
+
+// 換網址後重新整理頁面，讓 SignalR 也重新連到新的網址
+function saveApiUrl() {
+  localStorage.setItem(API_KEY, normalizeUrl(document.getElementById("apiUrl").value));
+  location.href = location.pathname;  // 去掉 ?api= 參數再重新載入
+}
+
+// ===== 原本的程式 =====
+const STORAGE_KEY = "smartqpass.myNumber";
+let status = { isOpen: true, currentNumber: 0, lastIssuedNumber: 0 };
+
+function myNumber() {
+  const v = localStorage.getItem(STORAGE_KEY);
+  return v ? parseInt(v, 10) : null;
+}
+
+function render() {
+  // 攤位畫面
+  document.getElementById("boothCurrent").textContent = status.currentNumber;
+  document.getElementById("boothIssued").textContent = status.lastIssuedNumber;
+  document.getElementById("boothWaiting").textContent = status.lastIssuedNumber - status.currentNumber;
+  document.getElementById("btnNext").disabled = status.currentNumber >= status.lastIssuedNumber;
+
+  // 客人畫面
+  const mine = myNumber();
+  document.getElementById("noTicket").style.display = mine ? "none" : "";
+  document.getElementById("hasTicket").style.display = mine ? "" : "none";
+  document.getElementById("btnTake").disabled = !status.isOpen;
+  if (mine) {
+    document.getElementById("myNumber").textContent = mine;
+    document.getElementById("custCurrent").textContent = status.currentNumber;
+    const ahead = mine - status.currentNumber;
+    document.getElementById("waiting").innerHTML = ahead <= 0
+      ? '<div class="turn">輪到您了，請前往攤位</div>'
+      : `前面還有 <b>${ahead}</b> 位`;
+  }
+}
+
+async function api(method, url) {
+  const res = await fetch(API_BASE + url, { method });
+  const body = await res.json().catch(() => ({}));
+  return { ok: res.ok, body };
+}
+
+async function testDb() {
+  document.getElementById("dbResult").textContent = "測試中…";
+  try {
+    const { body } = await api("GET", "/api/test/db");
+    document.getElementById("dbResult").textContent = JSON.stringify(body, null, 2);
+  } catch (err) {
+    document.getElementById("dbResult").textContent = "連線失敗：" + err.message +
+      "\n請確認 API 網址正確，以及 API 端的 CORS 有允許這個網頁的來源（按 F12 看 Console）";
+  }
+}
+
+async function loadStatus() {
+  let ok, body;
+  try { ({ ok, body } = await api("GET", "/api/test/status")); }
+  catch (err) { document.getElementById("boothMsg").textContent = "連不到 API：" + err.message; return; }
+  if (ok) { status = body; render(); }
+  else document.getElementById("boothMsg").textContent = body.message || "讀取狀態失敗";
+}
+
+async function take() {
+  document.getElementById("custMsg").textContent = "";
+  const { ok, body } = await api("POST", "/api/test/take");
+  if (!ok) { document.getElementById("custMsg").textContent = body.message || "取號失敗"; return; }
+  localStorage.setItem(STORAGE_KEY, body.myNumber);
+  render();
+}
+
+async function next() {
+  document.getElementById("boothMsg").textContent = "";
+  const { ok, body } = await api("POST", "/api/test/next");
+  if (!ok) document.getElementById("boothMsg").textContent = body.message || "叫號失敗";
+}
+
+function clearTicket() {
+  localStorage.removeItem(STORAGE_KEY);
+  render();
+}
+
+// SignalR：號碼有變動時，所有畫面即時更新
+const connection = new signalR.HubConnectionBuilder()
+  .withUrl(API_BASE + "/hubs/queue")
+  .withAutomaticReconnect()
+  .build();
+
+connection.on("NumberUpdated", s => { status = s; render(); });
+connection.onreconnecting(() => document.getElementById("conn").textContent = "（SignalR 重新連線中…）");
+connection.onreconnected(() => { document.getElementById("conn").textContent = "（SignalR 已連線）"; loadStatus(); });
+
+connection.start()
+  .then(() => document.getElementById("conn").textContent = "（SignalR 已連線）")
+  .catch(err => document.getElementById("conn").textContent = "（SignalR 連線失敗：" + err + "）");
+
+loadStatus();
+</script>
+</body>
+</html>
